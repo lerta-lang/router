@@ -4,9 +4,10 @@
 import Headers, Request, Response from 'std:http'
 import URL from 'std:url'
 
-## What a handler takes: the request, and the values of its pattern's parameters by their names,
+## What a handler takes: the request, the values of its pattern's parameters by their names, and
+## those of the query of its URL, as an HTML form encodes them, the last of a name taken, all
 ## decoded. A handler takes apart what it uses: `({ params }) -> ...`.
-export type Routed = { request: Request, params: Map<String, String> }
+export type Routed = { request: Request, params: Map<String, String>, query: Map<String, String> }
 
 export type Handler = (Routed) -> Promise<Response>
 
@@ -61,10 +62,12 @@ export class Router
   ## The response of the handler that the request's method and path take, as `serve` of std:http
   ## takes a handler.
   handle := (request: Request): Promise<Response> ->
-    segments := path_segments(request.url) else return { status: 400, body: 'bad path' }
+    url := URL.parse(request.url) else return { status: 400, body: 'bad path' }
+    segments := path_segments(url) else return { status: 400, body: 'bad path' }
     search := Search(request.method)
     if { handler, params } := find(search, @root, segments, Map())
-      return await handler({ request, params })
+      query := query_of(url) else return { status: 400, body: 'bad query' }
+      return await handler({ request, params, query })
     if search.allowed.is_empty()
       return { status: 404, body: 'not found' }
     not_allowed(search.allowed)
@@ -131,9 +134,14 @@ pattern_segments := (pattern: String) ->
 
 # The decoded segments of the path of a request's URL, which is absolute, `/` for an empty one, or
 # nil if a segment does not decode.
-path_segments := (url: String) ->
-  parsed := URL.parse(url) else return nil
-  parsed.path.is_empty() then [''] else parsed.path_parts()
+path_segments := (url: URL) -> url.path.is_empty() then [''] else url.path_parts()
+
+# The names and values of the query, the last of a name taken, or nil if one does not decode.
+query_of := (url: URL) ->
+  pairs := url.query_pairs() else return nil
+  query: Map<String, String>
+  query[name] = value for (name, value) in pairs
+  query
 
 # The route of the method and the segments under the node, the most specific first.
 find := (search: Search, node: Node, segments: String[], params: Map<String, String>): Found? ->

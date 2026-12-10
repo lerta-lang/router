@@ -59,6 +59,35 @@ describe 'matching', ->
     )
     assert (await response.text())! == 'hi'
 
+describe 'queries', ->
+  query_router := ->
+    router := Router()
+    router.get '/search', ({ query }) ->
+      names := [query.keys()...].sorted()
+      { body: ["#{name}=#{query[name]!}" for name in names].join(' ') }
+    router
+
+  test 'the query, decoded, the last value of a name taken', ->
+    router := query_router()
+    assert await answer(router, 'GET', '/search?q=a+b&tag=x&tag=y&e') == '200 e= q=a b tag=y'
+
+  test 'no query is an empty one', ->
+    assert await answer(query_router(), 'GET', '/search') == '200 '
+
+  test 'percent escapes, empty pairs and a fragment', ->
+    router := query_router()
+    assert await answer(router, 'GET', '/search?&&a%20b=%C3%A9#x') == '200 a b=é'
+
+  test 'a mounted router takes the query too', ->
+    router := Router()
+    router.mount '/api', query_router()
+    assert await answer(router, 'GET', '/api/search?q=1') == '200 q=1'
+
+  test '400 for a query that does not decode, of a request that a route takes', ->
+    router := query_router()
+    assert await answer(router, 'GET', '/search?q=%zz') == '400 bad query'
+    assert await answer(router, 'GET', '/other?q=%zz') == '404 not found'
+
 describe 'failures', ->
   test '404 for a path that no pattern takes', ->
     router := named_router()

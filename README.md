@@ -21,12 +21,15 @@ In `package.llit`:
 
 ```lerta
 dependencies:
-  'router': 'github.com/lerta-lang/router@0.1.0'
+  'router': 'github.com/lerta-lang/router@0.2.0'
 ```
 
 ## Handlers
 
-A handler takes the request and the values of its pattern's parameters, and takes apart what it uses: `({ request, params }) -> ...`, `({ params }) -> ...`, or `(_) -> ...`. It gives a `Response`, or a `Promise` of one.
+A handler takes the request, the values of its pattern's parameters, and those of the query, and takes apart what it uses: `({ request, params }) -> ...`, `({ query }) -> ...`, or `(_) -> ...`. It gives a `Response`, or a `Promise` of one.
+
+- `params` and `query` are maps of names to values, decoded.
+- `query` reads the query as an HTML form encodes it, `+` for a space; of a name given more than once, the last value is taken. A request that a route takes whose query does not decode gets 400; one that no route takes gets 404 or 405 as any other. A handler that needs every value of a repeated name reads them from `request.url`, as `URL.parse(request.url)!.query_pairs()` of std:url gives them.
 
 ## Patterns
 
@@ -40,7 +43,7 @@ A pattern is `/` and segments between `/`s:
 
 - The most specific pattern of the request's method answers, whatever order the routes were added in: at each segment a literal, then a parameter, then a rest.
 - Parameters are percent-decoded; a path that does not decode gets 400.
-- The query is not matched: a handler reads it from `request.url`.
+- The query is not matched: a handler reads it from `query`.
 - `/notes` and `/notes/` are different paths.
 
 ## Answers of the router itself
