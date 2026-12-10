@@ -1,0 +1,183 @@
+# Routes kept in a tree of the segments of their patterns, which a request's path walks: at each
+# node a literal segment first, then a parameter, then the rest of the path, so that the most
+# specific pattern answers whatever order the routes were added in.
+import Headers, Request, Response from 'std:http'
+import URL from 'std:url'
+
+## What a handler takes: the request, and the values of its pattern's parameters by their names,
+## decoded. A handler takes apart what it uses: `({ params }) -> ...`.
+export type Routed = { request: Request, params: Map<String, String> }
+
+export type Handler = (Routed) -> Promise<Response>
+
+## Handlers by method and path pattern. A pattern is `/` and segments between `/`s: a literal, as
+## `notes`; a parameter, as `:id`, which takes one segment that is not empty; or, last, the rest, as
+## `*path`, which takes what is left of the path, maybe nothing, so that `/files/*path` takes
+## `/files` too. A path that no pattern takes gets 404, and one that patterns take for other methods
+## only 405, with `Allow`; `HEAD` takes the handler of `GET`. The query is not matched.
+export class Router
+  private root := Node()
+
+  ## Adds the handler of the method, matched as written, as HTTP's methods are told by case, and of
+  ## the pattern. Throws a ValueError for a pattern that is not one, that gives a parameter a name
+  ## another pattern gives another at its place, or that the method has a handler of already.
+  route := (method: String, pattern: String, handler: Handler): void ->
+    node := node_of(@root, pattern, true)
+    throw ValueError("#{method} #{pattern} has a handler already") if method in node.handlers
+    node.handlers[method] = handler
+
+  get := (pattern: String, handler: Handler): void -> @route('GET', pattern, handler)
+  post := (pattern: String, handler: Handler): void -> @route('POST', pattern, handler)
+  put := (pattern: String, handler: Handler): void -> @route('PUT', pattern, handler)
+  patch := (pattern: String, handler: Handler): void -> @route('PATCH', pattern, handler)
+  delete := (pattern: String, handler: Handler): void -> @route('DELETE', pattern, handler)
+
+  ## Gives the paths under the prefix, a pattern without a rest, to the other router, as the path
+  ## after it, `/` for none as for `/` alone, with the prefix's parameters among its own, its own
+  ## taking the place of those of the same names; the routes that it has when a request comes,
+  ## those added since too. It answers after the routes of this router of the same prefix, and
+  ## cannot be mounted where a rest is, which would take its paths, nor in itself, directly or
+  ## through others.
+  mount := (prefix: String, router: Router): void ->
+    segments := pattern_segments(prefix) else throw ValueError("not a pattern: #{prefix}")
+    if segments.any((each) -> each.starts_with('*'))
+      throw ValueError("a rest in a prefix: #{prefix}")
+
+    # Else under an empty segment, which no path under the prefix walks.
+    if prefix != '/' and prefix.ends_with('/')
+      throw ValueError("a prefix that ends with /: #{prefix}")
+
+    # The prefix `/` is the root itself, whose paths are all under it.
+    node :=
+      if prefix == '/'
+        @root
+      else
+        node_of(@root, prefix, false)
+    throw ValueError("#{prefix} has a router mounted already") if node.mounted
+    throw ValueError("#{prefix}: a router mounted in itself") if mounts(router, @)
+    throw ValueError("#{prefix} has a rest, which takes the paths under it") if node.rest
+    node.mounted = router
+
+  ## The response of the handler that the request's method and path take, as `serve` of std:http
+  ## takes a handler.
+  handle := (request: Request): Promise<Response> ->
+    segments := path_segments(request.url) else return { status: 400, body: 'bad path' }
+    search := Search(request.method)
+    if { handler, params } := find(search, @root, segments, Map())
+      return await handler({ request, params })
+    if search.allowed.is_empty()
+      return { status: 404, body: 'not found' }
+    not_allowed(search.allowed)
+
+class Node
+  literals := Map<String, Node>()
+  var parameter: (String, Node)?
+  var rest: (String, Node)?
+  handlers := Map<String, Handler>()
+  var mounted: Router?
+
+# A route found: its handler, and the parameters on the way to it.
+struct Found
+  handler: Handler
+  params: Map<String, String>
+
+# A walk of the tree for a method, which notes the methods of every node that the path reaches
+# without one of it, for a 405 if none of the method is found: having found none, it has walked
+# every node that the path reaches.
+class Search
+  args
+    method: String
+  allowed := Set<String>()
+
+# The node of the pattern, made with those on the way to it if missing.
+node_of := (root: Node, pattern: String, may_rest: Bool) ->
+  segments := pattern_segments(pattern) else throw ValueError("not a pattern: #{pattern}")
+  var node = root
+  for i in 0..segments.length
+    node = child_of(node, segments[i], pattern, may_rest and i == segments.length - 1)
+  node
+
+# The child of the node for the segment of the pattern, made if missing.
+child_of := (node: Node, segment: String, pattern: String, may_rest: Bool) ->
+  if name := segment.without_prefix(':')
+    child := named_child(node.parameter, name, pattern)
+    node.parameter = (name, child)
+    child
+  else if name := segment.without_prefix('*')
+    throw ValueError("a rest that is not last: #{pattern}") unless may_rest
+    throw ValueError("a rest where a router is mounted: #{pattern}") if node.mounted
+    child := named_child(node.rest, name, pattern)
+    node.rest = (name, child)
+    child
+  else
+    return known if known := node.literals[segment]
+    child := Node()
+    node.literals[segment] = child
+    child
+
+# The node of a parameter or a rest of the name, the one there or a new one.
+named_child := (named: (String, Node)?, name: String, pattern: String) ->
+  (known, child) := named else return Node()
+  if known != name
+    throw ValueError("':#{name}' of #{pattern} is named '#{known}' by another pattern")
+  child
+
+# The segments of a pattern, or nil if it does not start with `/`, or names a parameter or a rest
+# without a name.
+pattern_segments := (pattern: String) ->
+  segments := pattern.without_prefix('/')?.split('/') else return nil
+  return nil if segments.any((segment) -> segment in [':', '*'])
+  segments
+
+# The decoded segments of the path of a request's URL, which is absolute, `/` for an empty one, or
+# nil if a segment does not decode.
+path_segments := (url: String) ->
+  parsed := URL.parse(url) else return nil
+  parsed.path.is_empty() then [''] else parsed.path_parts()
+
+# The route of the method and the segments under the node, the most specific first.
+find := (search: Search, node: Node, segments: String[], params: Map<String, String>): Found? ->
+  if segments.is_empty()
+    unless node.handlers.is_empty()
+      return { handler, params } if handler := handler_of(node, search.method)
+      search.allowed.add method for method in node.handlers.keys()
+  else
+    (first, rest) := (segments[0], segments[1..])
+    if child := node.literals[first]
+      return found if found := find(search, child, rest, params)
+    if (name, child) := node.parameter
+      unless first.is_empty()
+        return found if found := find(search, child, rest, with_param(params, name, first))
+  if (name, child) := node.rest
+    return find(search, child, [], with_param(params, name, segments.join('/')))
+  mounted := node.mounted else return nil
+  find(search, mounted.root, segments.is_empty() then [''] else segments, params)
+
+with_param := (params: Map<String, String>, name: String, value: String) ->
+  copy := { params... }
+  copy[name] = value
+  copy
+
+handler_of := (node: Node, method: String) ->
+  return handler if handler := node.handlers[method]
+  method == 'HEAD' then node.handlers['GET']
+
+not_allowed := (allowed: Set<String>) ->
+  methods := [allowed...]
+  methods.push 'HEAD' if 'GET' in methods and 'HEAD' not in methods
+  headers := Headers()
+  headers.set 'Allow', methods.sorted().join(', ')
+  Response(headers, body: 'method not allowed', status: 405)
+
+# Whether the router is the other one, or one that it mounts, directly or through others, so that
+# mounting it in the other would walk on for ever.
+mounts := (router: Router, other: Router): Bool ->
+  router == other or nodes_mount(router.root, other)
+
+nodes_mount := (node: Node, other: Router): Bool ->
+  if mounted := node.mounted
+    return true if mounts(mounted, other)
+  children := [node.literals.values()...]
+  children.push child if (_, child) := node.parameter
+  children.push child if (_, child) := node.rest
+  children.any((child) -> nodes_mount(child, other))

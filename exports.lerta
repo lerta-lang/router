@@ -1,0 +1,2 @@
+## An HTTP router for std:http: handlers by method and path pattern.
+export Handler, Routed, Router from './src/router'

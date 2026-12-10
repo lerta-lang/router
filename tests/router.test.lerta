@@ -1,0 +1,252 @@
+# The router's answers to requests, given to `handle` as `serve` of std:http gives them.
+import Headers, Request, Response from 'std:http'
+import assert_throws, describe, test from 'std:test'
+import Router from '../exports'
+
+# A request of the path, whose URL is absolute, as a server gives it.
+request := (method: String, path: String) ->
+  Request(method, url: "http://localhost#{path}", headers: Headers(), body: '')
+
+# The status and the body of the router's response.
+answer := (router: Router, method: String, url: String) ->
+  response := await router.handle(request(method, url))
+  "#{response.status} #{(await response.text())!}"
+
+# A router whose handlers answer with their names and the parameters that they take.
+named_router := ->
+  router := Router()
+  router.get '/', (_) -> { body: 'root' }
+  router.get '/notes', (_) -> { body: 'list' }
+  router.post '/notes', (_) -> { body: 'add' }
+  router.get '/notes/new', (_) -> { body: 'new' }
+  router.get '/notes/:id', ({ params }) -> { body: "show #{params['id']!}" }
+  router.delete '/notes/:id', ({ params }) -> { body: "delete #{params['id']!}" }
+  router.get '/notes/:id/tags/:tag', ({ params }) ->
+    { body: "tag #{params['id']!} #{params['tag']!}" }
+  router.get '/files/*path', ({ params }) -> { body: "file [#{params['path']!}]" }
+  router
+
+describe 'matching', ->
+  test 'a literal path', ->
+    assert await answer(named_router(), 'GET', '/notes') == '200 list'
+    assert await answer(named_router(), 'GET', '/') == '200 root'
+
+  test 'the method chooses among the handlers of a path', ->
+    assert await answer(named_router(), 'POST', '/notes') == '200 add'
+
+  test 'parameters, decoded', ->
+    router := named_router()
+    assert await answer(router, 'GET', '/notes/7') == '200 show 7'
+    assert await answer(router, 'GET', '/notes/a%20b/tags/x') == '200 tag a b x'
+
+  test 'a literal before a parameter, whatever the order they were added in', ->
+    assert await answer(named_router(), 'GET', '/notes/new') == '200 new'
+
+  test 'the rest of the path, maybe empty', ->
+    router := named_router()
+    assert await answer(router, 'GET', '/files/a/b.txt') == '200 file [a/b.txt]'
+    assert await answer(router, 'GET', '/files/') == '200 file []'
+    assert await answer(router, 'GET', '/files') == '200 file []'
+
+  test 'the query is not matched', ->
+    assert await answer(named_router(), 'GET', '/notes/7?full=1') == '200 show 7'
+
+  test 'the request reaches the handler', ->
+    router := Router()
+    router.post '/echo', ({ request }) -> { body: (await request.text())! }
+    response := await router.handle(
+      { method: 'POST', url: 'http://localhost/echo', headers: Headers(), body: 'hi' }
+    )
+    assert (await response.text())! == 'hi'
+
+describe 'failures', ->
+  test '404 for a path that no pattern takes', ->
+    router := named_router()
+    assert await answer(router, 'GET', '/other') == '404 not found'
+    assert await answer(router, 'GET', '/notes/') == '404 not found'
+
+  test 'an empty segment is no parameter', ->
+    assert await answer(named_router(), 'GET', '/notes//tags/x') == '404 not found'
+
+  test '405 with Allow for a path of other methods', ->
+    response := await named_router().handle(request('PUT', '/notes/7'))
+    assert response.status == 405
+    assert response.headers.get('Allow') == 'DELETE, GET, HEAD'
+
+  test 'HEAD takes the handler of GET', ->
+    assert await answer(named_router(), 'HEAD', '/notes') == '200 list'
+
+  test '400 for a path that does not decode', ->
+    assert await answer(named_router(), 'GET', '/notes/%zz') == '400 bad path'
+
+describe 'methods', ->
+  test 'a less specific pattern of the method answers past a more specific one of others', ->
+    router := Router()
+    router.get '/notes/new', (_) -> { body: 'new' }
+    router.delete '/notes/:id', ({ params }) -> { body: "delete #{params['id']!}" }
+    assert await answer(router, 'DELETE', '/notes/new') == '200 delete new'
+
+  test '405 names every method that the patterns of the path take', ->
+    router := Router()
+    router.get '/notes/new', (_) -> { body: 'new' }
+    router.delete '/notes/:id', (_) -> { body: 'delete' }
+    response := await router.handle(request('PUT', '/notes/new'))
+    assert response.status == 405
+    assert response.headers.get('Allow') == 'DELETE, GET, HEAD'
+
+  test 'a rest of other methods gives 405', ->
+    router := Router()
+    router.get '/files/*path', (_) -> { body: 'file' }
+    response := await router.handle(request('POST', '/files/x'))
+    assert response.status == 405
+    assert response.headers.get('Allow') == 'GET, HEAD'
+
+  test 'HEAD of a path without GET gets 405', ->
+    router := Router()
+    router.post '/notes', (_) -> { body: 'add' }
+    response := await router.handle(request('HEAD', '/notes'))
+    assert response.status == 405
+    assert response.headers.get('Allow') == 'POST'
+
+  test 'a handler of HEAD answers HEAD, and Allow names it once', ->
+    router := Router()
+    router.get '/notes', (_) -> { body: 'list' }
+    router.route 'HEAD', '/notes', (_) -> { body: 'head' }
+    assert await answer(router, 'HEAD', '/notes') == '200 head'
+    response := await router.handle(request('PUT', '/notes'))
+    assert response.headers.get('Allow') == 'GET, HEAD'
+
+describe 'mounting', ->
+  admin := ->
+    router := Router()
+    router.get '/users', (_) -> { body: 'users' }
+    router.get '/users/:name', ({ params }) ->
+      { body: "user #{params['name']!} of #{params['team']!}" }
+    router
+
+  test 'paths under the prefix go to the mounted router, with the parameters of both', ->
+    router := Router()
+    router.mount '/teams/:team', admin()
+    assert await answer(router, 'GET', '/teams/red/users') == '200 users'
+    assert await answer(router, 'GET', '/teams/red/users/ann') == '200 user ann of red'
+
+  test 'the mounted router answers with the routes added after it was mounted', ->
+    router := Router()
+    mounted := admin()
+    router.mount '/admin', mounted
+    mounted.get '/later', (_) -> { body: 'later' }
+    assert await answer(router, 'GET', '/admin/later') == '200 later'
+
+  test 'the methods of the prefix and of the mounted root meet', ->
+    router := Router()
+    mounted := Router()
+    mounted.post '/', (_) -> { body: 'mounted' }
+    router.get '/admin', (_) -> { body: 'own' }
+    router.mount '/admin', mounted
+    assert await answer(router, 'POST', '/admin') == '200 mounted'
+    response := await router.handle(request('PUT', '/admin'))
+    assert response.status == 405
+    assert response.headers.get('Allow') == 'GET, HEAD, POST'
+
+  test 'the routes of the router itself answer first', ->
+    router := Router()
+    router.mount '/admin', admin()
+    router.get '/admin/users', (_) -> { body: 'own' }
+    assert await answer(router, 'GET', '/admin/users') == '200 own'
+
+  test 'the prefix itself, with or without its slash, is the root of the mounted router', ->
+    router := Router()
+    mounted := Router()
+    mounted.get '/', (_) -> { body: 'home' }
+    router.mount '/admin', mounted
+    assert await answer(router, 'GET', '/admin') == '200 home'
+    assert await answer(router, 'GET', '/admin/') == '200 home'
+
+  test 'a router mounted at / takes every path that the router itself does not', ->
+    router := Router()
+    mounted := Router()
+    mounted.get '/x', (_) -> { body: 'x' }
+    mounted.get '/', (_) -> { body: 'home' }
+    router.get '/own', (_) -> { body: 'own' }
+    router.mount '/', mounted
+    assert await answer(router, 'GET', '/x') == '200 x'
+    assert await answer(router, 'GET', '/') == '200 home'
+    assert await answer(router, 'GET', '/own') == '200 own'
+
+  test 'a parameter of the mounted router takes the place of one of the prefix of its name', ->
+    router := Router()
+    mounted := Router()
+    mounted.get '/u/:name', ({ params }) -> { body: params['name']! }
+    router.mount '/t/:name', mounted
+    assert await answer(router, 'GET', '/t/a/u/b') == '200 b'
+
+  test 'routers mounted in mounted routers, and a 405 from one', ->
+    inner := Router()
+    inner.post '/c', (_) -> { body: 'c' }
+    middle := Router()
+    middle.mount '/b', inner
+    router := Router()
+    router.mount '/a', middle
+    assert await answer(router, 'POST', '/a/b/c') == '200 c'
+    response := await router.handle(request('GET', '/a/b/c'))
+    assert response.status == 405
+    assert response.headers.get('Allow') == 'POST'
+
+describe 'patterns refused', ->
+  test 'a second handler of a method and a pattern', ->
+    router := named_router()
+    assert_throws ValueError('GET /notes has a handler already'), ->
+      router.get '/notes', (_) -> Response()
+
+  test 'another name of a parameter at the same place', ->
+    router := named_router()
+    message := "':name' of /notes/:name is named 'id' by another pattern"
+    assert_throws ValueError(message), -> router.get('/notes/:name', (_) -> Response())
+
+  test 'a rest that is not last, or in a prefix', ->
+    router := Router()
+    assert_throws ValueError('a rest that is not last: /a/*rest/b'), ->
+      router.get '/a/*rest/b', (_) -> Response()
+    assert_throws ValueError('a rest in a prefix: /a/*rest'), ->
+      router.mount '/a/*rest', Router()
+
+  test 'a pattern without its first slash, or a parameter without a name', ->
+    router := Router()
+    assert_throws ValueError('not a pattern: notes'), -> router.get('notes', (_) -> Response())
+    assert_throws ValueError('not a pattern: /a/:'), -> router.get('/a/:', (_) -> Response())
+
+  test 'a second router at a prefix', ->
+    router := Router()
+    router.mount '/admin', Router()
+    assert_throws ValueError('/admin has a router mounted already'), ->
+      router.mount '/admin', Router()
+
+  test 'a rest and a mounted router at one place', ->
+    router := Router()
+    router.get '/admin/*path', (_) -> { body: 'rest' }
+    assert_throws ValueError('/admin has a rest, which takes the paths under it'), ->
+      router.mount '/admin', Router()
+    other := Router()
+    other.mount '/admin', Router()
+    assert_throws ValueError('a rest where a router is mounted: /admin/*path'), ->
+      other.get '/admin/*path', (_) -> { body: 'rest' }
+
+  test 'a prefix that is not a pattern', ->
+    router := Router()
+    assert_throws ValueError('not a pattern: admin'), -> router.mount('admin', Router())
+
+  test 'a router mounted in itself, directly or through another', ->
+    router := Router()
+    assert_throws ValueError('/: a router mounted in itself'), -> router.mount('/', router)
+    other := Router()
+    router.mount '/other', other
+    assert_throws ValueError('/back: a router mounted in itself'), -> other.mount('/back', router)
+
+  test 'a prefix that ends with /', ->
+    router := Router()
+    assert_throws ValueError('a prefix that ends with /: /admin/'), ->
+      router.mount '/admin/', Router()
+
+  test 'a rest without a name', ->
+    router := Router()
+    assert_throws ValueError('not a pattern: /a/*'), -> router.get('/a/*', (_) -> { body: '' })
